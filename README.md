@@ -13,3 +13,18 @@ https://concept-bytes.com/products/openchess-pcb
 # Build Instructions
 
 See `build_manual.pdf` 
+
+# Repository Setup
+
+A readme file from Concept Bytes has instructions on how to setup the Arduino Nano Board, the libraries, and all else.
+
+https://github.com/Concept-Bytes/Open-Chess
+
+# Magnets and other purchases
+
+Steel Disks - https://a.co/d/8SBtEyA
+
+Magnets - https://a.co/d/28nTC4X
+
+Arduino Nano - https://a.co/d/99wRN5F
+
