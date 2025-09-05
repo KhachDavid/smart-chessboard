@@ -1,6 +1,32 @@
 #include "chess_bot.h"
 #include <Arduino.h>
 
+// Helper to print human-readable WiFi status
+static const char* wifiStatusToString(int status) {
+    switch (status) {
+        case WL_IDLE_STATUS: return "WL_IDLE_STATUS";
+        case WL_NO_SSID_AVAIL: return "WL_NO_SSID_AVAIL";
+        case WL_SCAN_COMPLETED: return "WL_SCAN_COMPLETED";
+        case WL_CONNECTED: return "WL_CONNECTED";
+        case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
+        case WL_CONNECTION_LOST: return "WL_CONNECTION_LOST";
+        case WL_DISCONNECTED: return "WL_DISCONNECTED";
+        default: return "UNKNOWN";
+    }
+}
+
+// Helper to print encryption type
+static const char* wifiEncToString(uint8_t enc) {
+    switch (enc) {
+        case 0: return "ENC_TYPE_WEP";
+        case 1: return "ENC_TYPE_TKIP";
+        case 2: return "ENC_TYPE_CCMP";
+        case 3: return "ENC_TYPE_NONE";
+        case 4: return "ENC_TYPE_AUTO";
+        default: return "ENC_TYPE_UNKNOWN";
+    }
+}
+
 ChessBot::ChessBot(BoardDriver* boardDriver, ChessEngine* chessEngine, BotDifficulty diff) {
     _boardDriver = boardDriver;
     _chessEngine = chessEngine;
@@ -264,78 +290,179 @@ bool ChessBot::connectToWiFi() {
         Serial.println("WiFi module not found!");
         return false;
     }
-    
+
     Serial.print("Attempting to connect to SSID: ");
     Serial.println(SECRET_SSID);
-    
+
+    // Proactively scan for the SSID to ensure availability and log diagnostics
+    int8_t nets = WiFi.scanNetworks();
+    bool ssidFound = false;
+    Serial.print("Found ");
+    Serial.print(nets);
+    Serial.println(" networks");
+    for (int i = 0; i < nets; i++) {
+        String ssid = WiFi.SSID(i);
+        long rssi = WiFi.RSSI(i);
+        uint8_t enc = WiFi.encryptionType(i);
+        Serial.print("  ");
+        Serial.print(i + 1);
+        Serial.print(") SSID='");
+        Serial.print(ssid);
+        Serial.print("' RSSI=");
+        Serial.print(rssi);
+        Serial.print("dBm ENC=");
+        Serial.println(wifiEncToString(enc));
+        if (ssid == SECRET_SSID) {
+            ssidFound = true;
+        }
+    }
+    if (!ssidFound) {
+        Serial.println("SSID not visible right now. Will wait and rescan until visible...");
+    }
+
+    // Attempt indefinitely with exponential backoff and periodic re-scan
     int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 10) {
-        WiFi.begin(SECRET_SSID, SECRET_PASS);
-        delay(5000);
+    unsigned long lastScan = 0;
+    while (WiFi.status() != WL_CONNECTED) {
+        // If target SSID not visible, rescan and skip begin
+        if (!ssidFound || (millis() - lastScan > 15000)) {
+            nets = WiFi.scanNetworks();
+            ssidFound = false;
+            for (int i = 0; i < nets; i++) {
+                if (WiFi.SSID(i) == SECRET_SSID) { ssidFound = true; break; }
+            }
+            lastScan = millis();
+        }
+        if (!ssidFound) {
+            Serial.println("Target SSID still not visible. Waiting 3s before next scan...");
+            delay(3000);
+            continue;
+        }
+
+        int beginResult = WiFi.begin(SECRET_SSID, SECRET_PASS);
+        (void)beginResult;
+
+        // Wait a bit and check status repeatedly
+        unsigned long start = millis();
+        const unsigned long connectWindowMs = 15000;
+        while (millis() - start < connectWindowMs) {
+            int status = WiFi.status();
+            Serial.print("Status: ");
+            Serial.print(status);
+            Serial.print(" (");
+            Serial.print(wifiStatusToString(status));
+            Serial.println(")");
+            if (status == WL_CONNECTED) {
+                break;
+            }
+            delay(500);
+        }
+
+        if (WiFi.status() == WL_CONNECTED) {
+            Serial.println("Connected to WiFi!");
+            Serial.print("IP address: ");
+            Serial.println(WiFi.localIP());
+            return true;
+        }
+
         attempts++;
-        
+        unsigned long backoffFactor = (attempts < 6 ? attempts : 6);
+        unsigned long backoffMs = 500UL * (1UL << backoffFactor); // 0.5s,1s,2s,4s,8s,16s,32s
         Serial.print("Connection attempt ");
         Serial.print(attempts);
-        Serial.print("/10 - Status: ");
-        Serial.println(WiFi.status());
+        Serial.print(" - Backing off for ");
+        Serial.print(backoffMs);
+        Serial.println(" ms before retry...");
+
+        // For persistent failure modes, reset WiFi subsystem to clear stale state
+        if (attempts % 5 == 0) {
+            Serial.println("Resetting WiFi subsystem to recover...");
+            WiFi.end();
+            delay(200);
+        }
+
+        delay(backoffMs);
     }
-    
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("Connected to WiFi!");
-        Serial.print("IP address: ");
-        Serial.println(WiFi.localIP());
-        return true;
-    } else {
-        Serial.println("Failed to connect to WiFi");
-        return false;
-    }
+
+    // Should not reach here because loop returns on success
+    return false;
 }
 
 String ChessBot::makeStockfishRequest(String fen) {
-    WiFiSSLClient client;
-    
     Serial.println("Making API request to Stockfish...");
     Serial.print("FEN: ");
     Serial.println(fen);
-    
-    if (client.connect(STOCKFISH_API_URL, STOCKFISH_API_PORT)) {
-        // URL encode the FEN string
-        String encodedFen = urlEncode(fen);
-        
-        // Make HTTP GET request
-        String url = String(STOCKFISH_API_PATH) + "?fen=" + encodedFen + "&depth=" + String(settings.depth);
-        
-        Serial.print("Request URL: ");
-        Serial.println(url);
-        
-        client.println("GET " + url + " HTTP/1.1");
-        client.println("Host: " + String(STOCKFISH_API_URL));
-        client.println("Connection: close");
-        client.println();
-        
-        // Wait for response
-        unsigned long startTime = millis();
-        while (client.connected() && (millis() - startTime < settings.timeoutMs)) {
-            if (client.available()) {
-                String response = client.readString();
-                client.stop();
-                
+
+    // Retry indefinitely with exponential backoff until we get a valid response
+    unsigned long attempt = 0;
+    for (;;) {
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.println("WiFi disconnected. Attempting reconnection...");
+            bool reconnected = connectToWiFi();
+            if (!reconnected) {
+                Serial.println("WiFi reconnect failed. Will back off and retry...");
+            }
+        }
+
+        WiFiSSLClient client;
+        Serial.print("Stockfish API attempt #");
+        Serial.println(attempt + 1);
+
+        if (client.connect(STOCKFISH_API_URL, STOCKFISH_API_PORT)) {
+            // URL encode the FEN string
+            String encodedFen = urlEncode(fen);
+
+            // Make HTTP GET request
+            String url = String(STOCKFISH_API_PATH) + "?fen=" + encodedFen + "&depth=" + String(settings.depth);
+
+            Serial.print("Request URL: ");
+            Serial.println(url);
+
+            client.println("GET " + url + " HTTP/1.1");
+            client.println("Host: " + String(STOCKFISH_API_URL));
+            client.println("Connection: close");
+            client.println();
+
+            // Wait for response
+            String response = "";
+            unsigned long startTime = millis();
+            while (client.connected() && (millis() - startTime < settings.timeoutMs)) {
+                if (client.available()) {
+                    response = client.readString();
+                    break;
+                }
+                delay(10);
+            }
+
+            client.stop();
+
+            if (response.length() > 0) {
                 // Debug: Print raw response
                 Serial.println("=== RAW API RESPONSE ===");
                 Serial.println(response);
                 Serial.println("=== END RAW RESPONSE ===");
-                
-                return response;
+
+                // Basic HTTP status check; retry on non-200
+                if (response.startsWith("HTTP/1.1 200") || response.startsWith("HTTP/2 200") || response.indexOf(" 200 ") >= 0) {
+                    return response;
+                } else {
+                    Serial.println("Non-200 HTTP status from Stockfish API. Will retry...");
+                }
+            } else {
+                Serial.println("API request timeout or empty response. Will retry...");
             }
-            delay(10);
+        } else {
+            Serial.println("Failed to connect to Stockfish API. Will retry...");
         }
-        
-        client.stop();
-        Serial.println("API request timeout");
-        return "";
-    } else {
-        Serial.println("Failed to connect to Stockfish API");
-        return "";
+
+        // Exponential backoff with cap at ~32 seconds
+        unsigned long backoffFactor = (attempt < 5 ? attempt : 5);
+        unsigned long backoffMs = 1000UL * (1UL << backoffFactor);
+        Serial.print("Backing off for ");
+        Serial.print(backoffMs);
+        Serial.println(" ms before next attempt...");
+        delay(backoffMs);
+        attempt++;
     }
 }
 
